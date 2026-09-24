@@ -9,9 +9,8 @@ import {
   Send,
   CheckCircle2,
   XCircle,
-  Clock,
   Check,
-  FileText
+  AlertTriangle
 } from 'lucide-react';
 
 export const AdminOrders = () => {
@@ -21,6 +20,7 @@ export const AdminOrders = () => {
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [attendantNotes, setAttendantNotes] = useState('');
   const [copiedPhone, setCopiedPhone] = useState(false);
+  const [statusFeedback, setStatusFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const reloadOrders = () => {
     setOrders(storeService.getOrders());
@@ -42,16 +42,21 @@ export const AdminOrders = () => {
   });
 
   const handleUpdateStatus = (orderId: string, status: OrderStatus) => {
+    setStatusFeedback(null);
+
     if (status === 'cancelado') {
       if (!window.confirm(`Tem certeza de que deseja cancelar o pedido ${orderId}? As unidades reservadas voltarão ao estoque.`)) {
         return;
       }
     }
 
-    const updated = storeService.updateOrderStatus(orderId, status, attendantNotes);
-    if (updated) {
-      setSelectedOrder(updated);
+    const res = storeService.updateOrderStatus(orderId, status, attendantNotes);
+    if (res.success && res.order) {
+      setSelectedOrder(res.order);
       reloadOrders();
+      setStatusFeedback({ type: 'success', text: `Status do pedido ${orderId} atualizado para ${status.replace(/_/g, ' ')}.` });
+    } else {
+      setStatusFeedback({ type: 'error', text: res.message || 'Não foi possível alterar o status deste pedido.' });
     }
   };
 
@@ -65,10 +70,23 @@ export const AdminOrders = () => {
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-dark">Gestão de Pedidos</h1>
+          <h1 className="text-2xl font-bold text-dark">Gestão de Pedidos & Reservas</h1>
           <p className="text-xs text-dark/60">Consulte, confirme pagamentos, cancele ou abra conversas no WhatsApp.</p>
         </div>
       </div>
+
+      {statusFeedback && (
+        <div
+          className={`p-4 rounded text-xs flex items-center gap-2 border font-semibold ${
+            statusFeedback.type === 'success'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              : 'bg-red-50 text-red-800 border-red-200'
+          }`}
+        >
+          {statusFeedback.type === 'success' ? <CheckCircle2 size={18} /> : <AlertTriangle size={18} />}
+          <span>{statusFeedback.text}</span>
+        </div>
+      )}
 
       {/* Filters Bar */}
       <div className="bg-background p-4 rounded shadow-sm border border-dark/10 flex flex-col md:flex-row gap-4 justify-between">
@@ -145,7 +163,7 @@ export const AdminOrders = () => {
                         className={`px-2 py-1 rounded-full text-[10px] font-semibold uppercase ${
                           order.status === 'pagamento_confirmado' || order.status === 'concluido'
                             ? 'bg-emerald-100 text-emerald-800'
-                            : order.status === 'cancelado'
+                            : order.status === 'cancelado' || order.status === 'reserva_expirada'
                             ? 'bg-red-100 text-red-800'
                             : 'bg-amber-100 text-amber-800'
                         }`}
@@ -159,7 +177,7 @@ export const AdminOrders = () => {
                           setSelectedOrder(order);
                           setAttendantNotes(order.attendant_notes || '');
                         }}
-                        className="bg-dark text-background hover:bg-secondaryDark px-3 py-1.5 rounded text-[11px] font-semibold uppercase flex items-center gap-1 ml-auto"
+                        className="bg-dark text-background hover:bg-dark/90 px-3 py-1.5 rounded text-[11px] font-semibold uppercase flex items-center gap-1 ml-auto"
                       >
                         <Eye size={14} /> Detalhes
                       </button>
@@ -185,7 +203,7 @@ export const AdminOrders = () => {
                     className={`px-3 py-1 rounded-full text-xs font-semibold uppercase ${
                       selectedOrder.status === 'pagamento_confirmado' || selectedOrder.status === 'concluido'
                         ? 'bg-emerald-100 text-emerald-800'
-                        : selectedOrder.status === 'cancelado'
+                        : selectedOrder.status === 'cancelado' || selectedOrder.status === 'reserva_expirada'
                         ? 'bg-red-100 text-red-800'
                         : 'bg-amber-100 text-amber-800'
                     }`}
@@ -235,8 +253,13 @@ export const AdminOrders = () => {
                 </div>
 
                 <div>
-                  <h3 className="font-semibold uppercase text-dark/70 mb-2">Endereço de Entrega</h3>
-                  <p className="font-medium text-dark">
+                  <h3 className="font-semibold uppercase text-dark/70 mb-2">Modalidade & Endereço</h3>
+                  <p className="font-semibold text-dark uppercase mb-1">
+                    {selectedOrder.delivery_option === 'retirada_loja'
+                      ? 'Retirada em Loja Física (Rio Pardo)'
+                      : 'Entrega em Domicílio'}
+                  </p>
+                  <p className="text-dark/80">
                     {selectedOrder.address}, {selectedOrder.number}
                     {selectedOrder.complement ? ` - ${selectedOrder.complement}` : ''}
                   </p>
@@ -245,15 +268,6 @@ export const AdminOrders = () => {
                     Cidade/UF: {selectedOrder.city} - {selectedOrder.state}
                   </p>
                   <p className="text-dark/80">CEP: {selectedOrder.cep}</p>
-                  <span
-                    className={`inline-block mt-2 px-2 py-0.5 rounded text-[10px] font-semibold ${
-                      selectedOrder.cep_validated
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-amber-100 text-amber-800'
-                    }`}
-                  >
-                    {selectedOrder.cep_validated ? 'CEP Validado Automaticamente' : 'CEP Preenchido Manualmente'}
-                  </span>
                 </div>
               </div>
 

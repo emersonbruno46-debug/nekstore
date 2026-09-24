@@ -5,11 +5,8 @@ import {
   Search,
   Zap,
   Edit3,
-  AlertTriangle,
-  PackageCheck,
   CheckCircle2,
-  XCircle,
-  Plus
+  XCircle
 } from 'lucide-react';
 
 export const AdminInventory = () => {

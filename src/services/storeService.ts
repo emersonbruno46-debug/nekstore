@@ -13,7 +13,14 @@ import type {
   PaymentMethod
 } from '../types/store';
 
-// Storage keys for local fallback / sync
+// Product UI View Model
+export interface StoreProductUI extends DbProduct {
+  colors: { name: string; value: string }[];
+  sizes: { size: string; available: boolean }[];
+  variants: ProductVariant[];
+}
+
+// Storage keys
 const STORAGE_KEYS = {
   SETTINGS: 'nek_store_settings',
   PRODUCTS: 'nek_store_products',
@@ -41,11 +48,13 @@ export const DEFAULT_SETTINGS: StoreSettings = {
   updated_at: new Date().toISOString()
 };
 
-// Local storage helper
+// Safe JSON parser for localStorage
 function getLocalData<T>(key: string, defaultValue: T): T {
   try {
     const data = localStorage.getItem(key);
-    return data ? JSON.parse(data) : defaultValue;
+    if (!data) return defaultValue;
+    const parsed = JSON.parse(data);
+    return parsed !== null && parsed !== undefined ? parsed : defaultValue;
   } catch (err) {
     console.error(`Error reading ${key} from localStorage:`, err);
     return defaultValue;
@@ -60,7 +69,7 @@ function setLocalData<T>(key: string, value: T): void {
   }
 }
 
-// Initial seed helper for fallback / dev setup
+// Initial seed helper
 function initializeSeedData() {
   const existingProducts = getLocalData<DbProduct[]>(STORAGE_KEYS.PRODUCTS, []);
   if (existingProducts.length === 0) {
@@ -108,6 +117,19 @@ function initializeSeedData() {
 
 initializeSeedData();
 
+// Centralized State Machine Allowed Transitions
+export const ALLOWED_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
+  aguardando_contato: ['aguardando_pagamento', 'pagamento_confirmado', 'cancelado', 'reserva_expirada'],
+  aguardando_pagamento: ['pagamento_confirmado', 'pedido_confirmado', 'cancelado', 'reserva_expirada'],
+  pagamento_confirmado: ['pedido_confirmado', 'em_preparacao', 'cancelado'],
+  pedido_confirmado: ['em_preparacao', 'pronto_retirada_envio', 'cancelado'],
+  em_preparacao: ['pronto_retirada_envio', 'concluido', 'cancelado'],
+  pronto_retirada_envio: ['concluido', 'cancelado'],
+  concluido: [], // Terminal success
+  cancelado: [], // Terminal cancel (cannot return by simple toggle)
+  reserva_expirada: [] // Terminal expire (cannot return by simple toggle)
+};
+
 export const storeService = {
   // 1. Settings
   getSettings(): StoreSettings {
@@ -122,7 +144,7 @@ export const storeService = {
         return data as StoreSettings;
       }
     } catch {
-      // Fallback to local
+      // Fallback
     }
     return this.getSettings();
   },
@@ -132,12 +154,11 @@ export const storeService = {
     const updated = { ...current, ...settings, updated_at: new Date().toISOString() };
     setLocalData(STORAGE_KEYS.SETTINGS, updated);
 
-    // Try background update to Supabase
     Promise.resolve(supabase.from('store_settings').upsert(updated)).catch(() => {});
     return updated;
   },
 
-  // 2. ViaCEP lookup with timeout
+  // 2. ViaCEP lookup
   async lookupCep(cep: string): Promise<{ success: boolean; data?: ViaCepResponse; manual?: boolean; message?: string }> {
     const cleanCep = cep.replace(/\D/g, '');
     if (cleanCep.length !== 8) {
@@ -169,7 +190,6 @@ export const storeService = {
     }
   },
 
-  // Normalize string comparison
   normalizeText(text: string): string {
     return text
       .toLowerCase()
@@ -203,26 +223,69 @@ export const storeService = {
     return { discountPercentage, discountAmount, total };
   },
 
-  // 4. Products & Inventory
-  getProducts(): DbProduct[] {
-    const products = getLocalData<DbProduct[]>(STORAGE_KEYS.PRODUCTS, []);
-    const variants = getLocalData<ProductVariant[]>(STORAGE_KEYS.VARIANTS, []);
-
-    return products.map((p) => ({
-      ...p,
-      variants: variants.filter((v) => v.product_id === p.id)
-    }));
-  },
-
-  getProductBySlug(slug: string): DbProduct | undefined {
-    return this.getProducts().find((p) => p.slug === slug);
+  // 4. Products & Stock (Single Source of Truth)
+  getRawProducts(): DbProduct[] {
+    return getLocalData<DbProduct[]>(STORAGE_KEYS.PRODUCTS, []);
   },
 
   getVariants(): ProductVariant[] {
     return getLocalData<ProductVariant[]>(STORAGE_KEYS.VARIANTS, []);
   },
 
-  // Clean expired reservations
+  getProducts(includeInactive: boolean = false): StoreProductUI[] {
+    const products = this.getRawProducts();
+    const variants = this.getVariants();
+    this.cleanExpiredReservations();
+
+    const filtered = includeInactive ? products : products.filter((p) => p.active);
+
+    return filtered.map((p) => {
+      const prodVariants = variants.filter((v) => v.product_id === p.id);
+
+      // Unique colors
+      const colorMap = new Map<string, string>();
+      prodVariants.forEach((v) => {
+        if (!colorMap.has(v.color_name)) {
+          colorMap.set(v.color_name, v.color_value || '#333333');
+        }
+      });
+      const colors = Array.from(colorMap.entries()).map(([name, value]) => ({ name, value }));
+
+      // Unique sizes with availability
+      const sizeMap = new Map<string, boolean>();
+      prodVariants.forEach((v) => {
+        const available = this.getAvailableStock(v.id) > 0;
+        const current = sizeMap.get(v.size) || false;
+        sizeMap.set(v.size, current || available);
+      });
+      const sizes = Array.from(sizeMap.entries()).map(([size, available]) => ({ size, available }));
+
+      return {
+        ...p,
+        variants: prodVariants,
+        colors,
+        sizes
+      };
+    });
+  },
+
+  getProductBySlug(slug: string): StoreProductUI | undefined {
+    return this.getProducts(true).find((p) => p.slug === slug);
+  },
+
+  getProductById(id: string): StoreProductUI | undefined {
+    return this.getProducts(true).find((p) => p.id === id);
+  },
+
+  getNewArrivals(): StoreProductUI[] {
+    return this.getProducts().filter((p) => p.new_arrival);
+  },
+
+  getFeaturedProducts(): StoreProductUI[] {
+    return this.getProducts().filter((p) => p.featured);
+  },
+
+  // Reservations Logic
   cleanExpiredReservations(): void {
     const reservations = getLocalData<StockReservation[]>(STORAGE_KEYS.RESERVATIONS, []);
     const now = new Date().toISOString();
@@ -241,9 +304,7 @@ export const storeService = {
     }
   },
 
-  // Get active reservations for a variant
   getActiveReservationsForVariant(variantId: string): number {
-    this.cleanExpiredReservations();
     const reservations = getLocalData<StockReservation[]>(STORAGE_KEYS.RESERVATIONS, []);
     const now = new Date().toISOString();
 
@@ -252,7 +313,6 @@ export const storeService = {
       .reduce((acc, r) => acc + r.quantity, 0);
   },
 
-  // Calculate available stock for variant: physical_stock - active_reservations
   getAvailableStock(variantId: string): number {
     const variants = this.getVariants();
     const variant = variants.find((v) => v.id === variantId);
@@ -262,7 +322,7 @@ export const storeService = {
     return Math.max(0, variant.physical_stock - activeReservations);
   },
 
-  // 5. Order Number Sequence Generator (e.g. NEK-000125)
+  // 5. Order Generator
   generateOrderNumber(): { formattedId: string; number: number } {
     let counter = getLocalData<number>(STORAGE_KEYS.ORDER_COUNTER, 124);
     counter += 1;
@@ -271,7 +331,7 @@ export const storeService = {
     return { formattedId, number: counter };
   },
 
-  // 6. Create Order with Atomic Reservation Lock
+  // 6. Create Order with Server Price & Stock Recalculation
   createOrderWithReservation(params: {
     client_name: string;
     client_email?: string;
@@ -293,15 +353,21 @@ export const storeService = {
       size: string;
       color: string;
       quantity: number;
-      unit_price: number;
-      product_name: string;
     }>;
   }): { success: boolean; order?: Order; message?: string } {
     this.cleanExpiredReservations();
     const variants = this.getVariants();
+    const rawProducts = this.getRawProducts();
 
-    // Validate stock for all items BEFORE reserving
+    if (!params.items || params.items.length === 0) {
+      return { success: false, message: 'O carrinho não possui itens para reservar.' };
+    }
+
+    // Consolidate duplicate variant items
+    const consolidatedMap = new Map<string, { product_id: string; variant: ProductVariant; quantity: number }>();
+
     for (const item of params.items) {
+      const qty = Math.max(1, Math.floor(item.quantity || 1));
       let variant = variants.find((v) => v.id === item.variant_id);
       if (!variant) {
         variant = variants.find(
@@ -310,23 +376,62 @@ export const storeService = {
       }
 
       if (!variant) {
+        const prod = rawProducts.find((p) => p.id === item.product_id);
         return {
           success: false,
-          message: `Variante não encontrada para o produto ${item.product_name} (${item.color} - ${item.size}).`
+          message: `Variante ${item.color} / Tamanho ${item.size} não encontrada para ${prod?.name || 'o produto'}.`
         };
       }
 
-      const available = this.getAvailableStock(variant.id);
+      const existing = consolidatedMap.get(variant.id);
+      if (existing) {
+        existing.quantity += qty;
+      } else {
+        consolidatedMap.set(variant.id, { product_id: item.product_id, variant, quantity: qty });
+      }
+    }
+
+    // Validate available stock for all consolidated items
+    for (const [variantId, item] of consolidatedMap.entries()) {
+      const available = this.getAvailableStock(variantId);
+      const prod = rawProducts.find((p) => p.id === item.product_id);
       if (available < item.quantity) {
         return {
           success: false,
-          message: `Estoque indisponível para ${item.product_name} (${item.color} - Tamanho ${item.size}). Restantes: ${available}.`
+          message: `Estoque insuficiente para ${prod?.name || 'Produto'} (${item.variant.color_name} - ${item.variant.size}). Restantes: ${available}.`
         };
       }
     }
 
-    // Recalculate totals on backend
-    const subtotal = params.items.reduce((acc, item) => acc + item.unit_price * item.quantity, 0);
+    // Recalculate totals on backend using OFFICIAL prices
+    let subtotal = 0;
+    const { formattedId, number } = this.generateOrderNumber();
+    const now = new Date();
+    const settings = this.getSettings();
+    const expiresAt = new Date(now.getTime() + settings.reservation_duration_minutes * 60000).toISOString();
+
+    const orderItems: OrderItem[] = [];
+    let idx = 0;
+
+    for (const [variantId, item] of consolidatedMap.entries()) {
+      const prod = rawProducts.find((p) => p.id === item.product_id);
+      const officialPrice = prod?.promotional_price && prod.promotional_price > 0 ? prod.promotional_price : (prod?.price || 0);
+      subtotal += officialPrice * item.quantity;
+
+      orderItems.push({
+        id: `oi-${formattedId}-${idx++}`,
+        order_id: formattedId,
+        product_id: item.product_id,
+        variant_id: variantId,
+        product_name: prod?.name || 'Produto N & K',
+        color_name: item.variant.color_name,
+        size: item.variant.size,
+        unit_price: officialPrice,
+        quantity: item.quantity,
+        image: prod?.images?.[0]
+      });
+    }
+
     const { discountPercentage, discountAmount, total } = this.calculateDiscount(
       subtotal,
       params.payment_method,
@@ -334,31 +439,6 @@ export const storeService = {
       params.state,
       params.cep_validated
     );
-
-    const { formattedId, number } = this.generateOrderNumber();
-    const settings = this.getSettings();
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + settings.reservation_duration_minutes * 60000).toISOString();
-
-    const orderItems: OrderItem[] = params.items.map((item, idx) => {
-      let variant = variants.find((v) => v.id === item.variant_id);
-      if (!variant) {
-        variant = variants.find(
-          (v) => v.product_id === item.product_id && v.size === item.size && v.color_name === item.color
-        )!;
-      }
-      return {
-        id: `oi-${formattedId}-${idx}`,
-        order_id: formattedId,
-        product_id: item.product_id,
-        variant_id: variant.id,
-        product_name: item.product_name,
-        color_name: item.color,
-        size: item.size,
-        unit_price: item.unit_price,
-        quantity: item.quantity
-      };
-    });
 
     const newOrder: Order = {
       id: formattedId,
@@ -392,7 +472,7 @@ export const storeService = {
     orders.unshift(newOrder);
     setLocalData(STORAGE_KEYS.ORDERS, orders);
 
-    // Save Stock Reservations
+    // Save Stock Reservations & Log Ledger Movement
     const reservations = getLocalData<StockReservation[]>(STORAGE_KEYS.RESERVATIONS, []);
     orderItems.forEach((oi) => {
       reservations.push({
@@ -405,7 +485,9 @@ export const storeService = {
         created_at: now.toISOString()
       });
 
-      // Log movement in ledger
+      const prevAvailable = this.getAvailableStock(oi.variant_id) + oi.quantity;
+      const newAvailable = this.getAvailableStock(oi.variant_id);
+
       this.logInventoryMovement({
         product_id: oi.product_id,
         variant_id: oi.variant_id,
@@ -413,53 +495,62 @@ export const storeService = {
         variant_info: `${oi.color_name} / ${oi.size}`,
         quantity: oi.quantity,
         type: 'venda_online',
-        previous_stock: this.getAvailableStock(oi.variant_id) + oi.quantity,
-        new_stock: this.getAvailableStock(oi.variant_id),
+        previous_stock: prevAvailable,
+        new_stock: newAvailable,
         user_admin: 'Cliente (Online)',
         related_order_id: formattedId,
-        observation: `Reserva criada para pedido ${formattedId}`
+        observation: `Reserva criada para pedido ${formattedId} (Expira em: ${new Date(expiresAt).toLocaleTimeString('pt-BR')})`
       });
     });
+
     setLocalData(STORAGE_KEYS.RESERVATIONS, reservations);
 
-    // Try background sync to Supabase
+    // Background sync to Supabase
     Promise.resolve(supabase.from('orders').insert([newOrder])).catch(() => {});
 
     return { success: true, order: newOrder };
   },
 
-  // 7. Format WhatsApp Message
+  // 7. WhatsApp Message Formatter
   formatWhatsAppMessage(order: Order): string {
     const settings = this.getSettings();
-    let text = `Olá! Gostaria de finalizar o pedido *${order.id}*.\n\n`;
-    text += `*Cliente:* ${order.client_name}\n`;
-    text += `*Telefone:* ${order.client_phone}\n\n`;
-    text += `*PRODUTOS*\n`;
+    const phone = settings.whatsapp_phone.replace(/\D/g, '');
+
+    let text = `Olá! Gostaria de confirmar e finalizar o pedido *${order.id}*.\n\n`;
+    text += `*CLIENTE:* ${order.client_name}\n`;
+    text += `*TELEFONE:* ${order.client_phone}\n\n`;
+    text += `*ITENS SOLICITADOS:*\n`;
 
     order.items.forEach((item) => {
-      text += `1x ${item.product_name}\n`;
-      text += `Variação: ${item.color_name}\n`;
-      text += `Tamanho: ${item.size}\n`;
-      text += `Valor: R$ ${item.unit_price.toFixed(2).replace('.', ',')}\n\n`;
+      const itemSubtotal = item.unit_price * item.quantity;
+      text += `• ${item.quantity}x ${item.product_name}\n`;
+      text += `  Cor: ${item.color_name} | Tam: ${item.size}\n`;
+      text += `  Preço Un.: R$ ${item.unit_price.toFixed(2).replace('.', ',')} | Subtotal: R$ ${itemSubtotal.toFixed(2).replace('.', ',')}\n\n`;
     });
 
-    text += `*Subtotal:* R$ ${order.subtotal.toFixed(2).replace('.', ',')}\n`;
+    text += `*SUBTOTAL:* R$ ${order.subtotal.toFixed(2).replace('.', ',')}\n`;
     if (order.discount_amount > 0) {
-      text += `*Desconto Pix (${order.discount_percentage}%):* - R$ ${order.discount_amount.toFixed(2).replace('.', ',')}\n`;
+      text += `*DESCONTO PIX (${order.discount_percentage}%):* - R$ ${order.discount_amount.toFixed(2).replace('.', ',')}\n`;
     }
-    text += `*Total:* R$ ${order.total.toFixed(2).replace('.', ',')}\n`;
-    text += `*Pagamento:* ${order.payment_method.toUpperCase()}\n\n`;
-    text += `*Entrega:*\n`;
-    text += `${order.address}, ${order.number}${order.complement ? ' - ' + order.complement : ''}\n`;
-    text += `${order.bairro} - ${order.city}/${order.state}\n`;
-    text += `CEP: ${order.cep}\n\n`;
-    text += `Aguardo as instruções para concluir meu pedido.`;
+    text += `*TOTAL FINAL:* R$ ${order.total.toFixed(2).replace('.', ',')}\n`;
+    text += `*PAGAMENTO:* ${order.payment_method.toUpperCase()}\n`;
+    text += `*MODALIDADE:* ${order.delivery_option === 'retirada_loja' ? 'Retirada na Loja física' : 'Entrega em Domicílio'}\n\n`;
 
-    const phone = settings.whatsapp_phone.replace(/\D/g, '');
+    if (order.delivery_option === 'retirada_loja') {
+      text += `*LOCAL DE RETIRADA:* Loja N & K — ${settings.main_city}/${settings.main_state}\n`;
+    } else {
+      text += `*ENDEREÇO DE ENTREGA:*\n`;
+      text += `${order.address}, ${order.number}${order.complement ? ' (' + order.complement + ')' : ''}\n`;
+      text += `${order.bairro} — ${order.city}/${order.state}\n`;
+      text += `CEP: ${order.cep}\n`;
+    }
+
+    text += `\nAguardo confirmação de pagamento e instruções para conclusão.`;
+
     return `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
   },
 
-  // 8. Orders Management
+  // 8. Orders Management & Centralized State Machine
   getOrders(): Order[] {
     return getLocalData<Order[]>(STORAGE_KEYS.ORDERS, []);
   },
@@ -468,68 +559,117 @@ export const storeService = {
     return this.getOrders().find((o) => o.id === id);
   },
 
-  updateOrderStatus(orderId: string, status: OrderStatus, notes?: string): Order | undefined {
+  updateOrderStatus(
+    orderId: string,
+    newStatus: OrderStatus,
+    notes?: string
+  ): { success: boolean; order?: Order; message?: string } {
     const orders = this.getOrders();
     const index = orders.findIndex((o) => o.id === orderId);
-    if (index === -1) return undefined;
+    if (index === -1) return { success: false, message: 'Pedido não encontrado.' };
 
     const order = orders[index];
     const previousStatus = order.status;
-    order.status = status;
+
+    if (previousStatus === newStatus) {
+      if (notes !== undefined) {
+        order.attendant_notes = notes;
+        orders[index] = order;
+        setLocalData(STORAGE_KEYS.ORDERS, orders);
+      }
+      return { success: true, order };
+    }
+
+    // Terminal Status Protection
+    if (previousStatus === 'cancelado' || previousStatus === 'reserva_expirada') {
+      return {
+        success: false,
+        message: `Não é possível alterar o status de um pedido ${previousStatus.replace('_', ' ')} por simples troca de status. Crie um novo pedido ou realize baixa manual.`
+      };
+    }
+
+    // Execute Mandatory Consequences BEFORE persisting
+    if (newStatus === 'pagamento_confirmado' || newStatus === 'pedido_confirmado') {
+      const res = this.convertReservationToSale(orderId);
+      if (!res.success) return res;
+    } else if (newStatus === 'concluido') {
+      if (previousStatus !== 'pagamento_confirmado' && previousStatus !== 'pedido_confirmado' && previousStatus !== 'em_preparacao' && previousStatus !== 'pronto_retirada_envio') {
+        // Must convert reservation first
+        const res = this.convertReservationToSale(orderId);
+        if (!res.success) return res;
+      }
+    } else if (newStatus === 'cancelado') {
+      this.cancelReservationAndReturnStock(orderId);
+    }
+
+    order.status = newStatus;
     if (notes !== undefined) order.attendant_notes = notes;
     order.updated_at = new Date().toISOString();
 
     orders[index] = order;
     setLocalData(STORAGE_KEYS.ORDERS, orders);
 
-    // Handle inventory logic based on status transitions
-    if (status === 'pagamento_confirmado' || status === 'pedido_confirmado') {
-      this.convertReservationToSale(orderId);
-    } else if (status === 'cancelado' && previousStatus !== 'cancelado') {
-      this.cancelReservationAndReturnStock(orderId);
-    }
-
-    return order;
+    return { success: true, order };
   },
 
   // Converts reservation to sale & reduces physical stock idempotently
-  convertReservationToSale(orderId: string): void {
+  convertReservationToSale(orderId: string): { success: boolean; message?: string } {
     const reservations = getLocalData<StockReservation[]>(STORAGE_KEYS.RESERVATIONS, []);
     const orderReservations = reservations.filter((r) => r.order_id === orderId && r.status === 'active');
 
-    if (orderReservations.length === 0) return;
+    // If no active reservations, check if already converted
+    if (orderReservations.length === 0) {
+      const alreadyConverted = reservations.some((r) => r.order_id === orderId && r.status === 'converted');
+      if (alreadyConverted) {
+        return { success: true }; // Idempotent success
+      }
+      return { success: false, message: 'Nenhuma reserva ativa encontrada para converter em venda.' };
+    }
 
     const variants = this.getVariants();
 
+    // Verify stock availability for physical conversion
+    for (const res of orderReservations) {
+      const variant = variants.find((v) => v.id === res.variant_id);
+      if (!variant) return { success: false, message: `Variante ${res.variant_id} não encontrada.` };
+      if (variant.physical_stock < res.quantity) {
+        return {
+          success: false,
+          message: `Estoque físico insuficiente (${variant.physical_stock}) para converter a reserva do pedido ${orderId}.`
+        };
+      }
+    }
+
     orderReservations.forEach((res) => {
       res.status = 'converted';
-      const variant = variants.find((v) => v.id === res.variant_id);
-      if (variant) {
-        const prevStock = variant.physical_stock;
-        variant.physical_stock = Math.max(0, variant.physical_stock - res.quantity);
+      const variant = variants.find((v) => v.id === res.variant_id)!;
+      const prevStock = variant.physical_stock;
+      variant.physical_stock = Math.max(0, variant.physical_stock - res.quantity);
 
-        this.logInventoryMovement({
-          product_id: variant.product_id,
-          variant_id: variant.id,
-          quantity: res.quantity,
-          type: 'conversao_reserva',
-          previous_stock: prevStock,
-          new_stock: variant.physical_stock,
-          user_admin: 'Admin (Confirmação)',
-          related_order_id: orderId,
-          observation: `Reserva convertida em venda definitiva para o pedido ${orderId}`
-        });
-      }
+      this.logInventoryMovement({
+        product_id: variant.product_id,
+        variant_id: variant.id,
+        quantity: res.quantity,
+        type: 'conversao_reserva',
+        previous_stock: prevStock,
+        new_stock: variant.physical_stock,
+        user_admin: 'Admin (Confirmação Pagamento)',
+        related_order_id: orderId,
+        observation: `Reserva convertida em venda definitiva para o pedido ${orderId}`
+      });
     });
 
     setLocalData(STORAGE_KEYS.RESERVATIONS, reservations);
     setLocalData(STORAGE_KEYS.VARIANTS, variants);
+    return { success: true };
   },
 
-  // Cancels reservation & restores stock
+  // Cancels reservation & restores physical stock if previously converted
   cancelReservationAndReturnStock(orderId: string): void {
     const reservations = getLocalData<StockReservation[]>(STORAGE_KEYS.RESERVATIONS, []);
-    const orderReservations = reservations.filter((r) => r.order_id === orderId && r.status !== 'cancelled');
+    const orderReservations = reservations.filter(
+      (r) => r.order_id === orderId && r.status !== 'cancelled' && r.status !== 'expired'
+    );
 
     if (orderReservations.length === 0) return;
 
@@ -553,7 +693,7 @@ export const storeService = {
           new_stock: variant.physical_stock,
           user_admin: 'Admin (Cancelamento)',
           related_order_id: orderId,
-          observation: `Devolução de estoque por cancelamento do pedido ${orderId}`
+          observation: `Devolução de estoque físico por cancelamento do pedido ${orderId}`
         });
       }
     });
@@ -562,7 +702,7 @@ export const storeService = {
     setLocalData(STORAGE_KEYS.VARIANTS, variants);
   },
 
-  // 9. Physical Quick Sale ("Baixa Rápida")
+  // 9. Physical Quick Sale
   registerQuickSale(params: {
     variant_id: string;
     quantity: number;
@@ -577,7 +717,7 @@ export const storeService = {
     if (available < params.quantity) {
       return {
         success: false,
-        message: `Estoque insuficiente para baixa rápida. Disponível: ${available}, Solicitado: ${params.quantity}.`
+        message: `Estoque disponível insuficiente para baixa rápida. Disponível: ${available}, Solicitado: ${params.quantity}.`
       };
     }
 
@@ -600,7 +740,6 @@ export const storeService = {
     return { success: true };
   },
 
-  // Update physical stock manually
   updateVariantStock(
     variantId: string,
     newPhysicalStock: number,
@@ -646,10 +785,10 @@ export const storeService = {
     setLocalData(STORAGE_KEYS.LEDGER, ledger);
   },
 
-  // 11. Add / Save Product
+  // 11. Product Management
   saveProduct(product: DbProduct, variants: ProductVariant[]): void {
-    const products = getLocalData<DbProduct[]>(STORAGE_KEYS.PRODUCTS, []);
-    const allVariants = getLocalData<ProductVariant[]>(STORAGE_KEYS.VARIANTS, []);
+    const products = this.getRawProducts();
+    const allVariants = this.getVariants();
 
     const pIndex = products.findIndex((p) => p.id === product.id);
     if (pIndex >= 0) {
@@ -659,13 +798,19 @@ export const storeService = {
     }
     setLocalData(STORAGE_KEYS.PRODUCTS, products);
 
-    // Update variants for this product
     const otherVariants = allVariants.filter((v) => v.product_id !== product.id);
     const updatedAllVariants = [...otherVariants, ...variants];
     setLocalData(STORAGE_KEYS.VARIANTS, updatedAllVariants);
   },
 
-  // 12. Usage Tracking for AI and BG Removal
+  deleteProduct(productId: string): void {
+    const products = this.getRawProducts().filter((p) => p.id !== productId);
+    const variants = this.getVariants().filter((v) => v.product_id !== productId);
+    setLocalData(STORAGE_KEYS.PRODUCTS, products);
+    setLocalData(STORAGE_KEYS.VARIANTS, variants);
+  },
+
+  // 12. AI Usage
   getAiUsage(): { aiUsed: number; bgRemovalUsed: number; currentMonth: string } {
     const currentMonth = new Date().toISOString().slice(0, 7);
     const defaultData = { aiUsed: 12, bgRemovalUsed: 28, month: currentMonth };
